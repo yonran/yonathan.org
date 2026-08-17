@@ -2,13 +2,6 @@ variable "account_id" {
   type      = string
   sensitive = true
 }
-variable "backend_access_key_id" {
-  type = string
-}
-variable "backend_secret_access_key" {
-  type      = string
-  sensitive = true
-}
 variable "cloudflare_api_token" {
   type      = string
   sensitive = true
