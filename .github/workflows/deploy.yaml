@@ -3,7 +3,11 @@ on:
   # note: the apply step only happens on master
   # since the production environment only unblocks on master
   push:
+    # built-site is written by terraform-apply below; don't redeploy it
+    branches-ignore: [built-site]
   pull_request:
+permissions:
+  contents: read
 jobs:
   build-cobalt:
     runs-on: ubuntu-latest
@@ -136,6 +140,13 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     needs: [terraform-plan]
+    # one deploy at a time, so built-site commits land in deploy order
+    concurrency:
+      group: production
+      cancel-in-progress: false
+    permissions:
+      # push to built-site; only granted after the production approval
+      contents: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -187,3 +198,27 @@ jobs:
           RCLONE_CONFIG_R2_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY_ID }}
           RCLONE_CONFIG_R2_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY }}
           RCLONE_CONFIG_R2_ENDPOINT: https://${{ secrets.CLOUDFLARE_ACCOUNT_ID }}.r2.cloudflarestorage.com
+      - uses: actions/checkout@v7
+        with:
+          ref: built-site
+          path: built-site
+      - name: Commit deployed site to built-site branch
+        working-directory: built-site
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          # artifacts don't preserve file modes
+          git config core.fileMode false
+          find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          cp -a "$GITHUB_WORKSPACE/_site/." .
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Deployed site is identical to built-site; nothing to commit"
+            exit 0
+          fi
+          subject=$(git -C "$GITHUB_WORKSPACE" show -s --format=%s "$SOURCE_SHA")
+          author=$(git -C "$GITHUB_WORKSPACE" show -s --format='%an <%ae>' "$SOURCE_SHA")
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -q --author="$author" -m "Build ${SOURCE_SHA:0:7}: $subject"
+          git push origin HEAD:refs/heads/built-site
