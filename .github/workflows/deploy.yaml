@@ -82,6 +82,9 @@ jobs:
   terraform-plan:
     runs-on: ubuntu-latest
     needs: [build-images, build-cloudflare-workers]
+    outputs:
+      # terraform-apply (and its approval prompt) runs only when this is 'true'
+      changed: ${{ steps.terraform-plan.outputs.changed == 'true' || steps.site-sync.outputs.changed == 'true' || steps.built-site.outputs.changed == 'true' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -104,6 +107,8 @@ jobs:
       - uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: 1.1.7
+          # pass terraform's own exit code through, for -detailed-exitcode
+          terraform_wrapper: false
       - run: |
           terraform -chdir=_terraform init \
             -backend-config="secret_key=$TF_VAR_backend_secret_access_key" \
@@ -114,7 +119,18 @@ jobs:
           TF_VAR_backend_access_key_id: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY_ID }}
           TF_VAR_backend_secret_access_key: ${{ secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY }}
       - run: terraform -chdir=_terraform validate
-      - run: terraform -chdir=_terraform plan -no-color -out=../tfplan
+      - id: terraform-plan
+        run: |
+          # -detailed-exitcode: 0 = no changes, 2 = changes, 1 = error
+          set +e
+          terraform -chdir=_terraform plan -no-color -detailed-exitcode -out=../tfplan
+          status=$?
+          set -e
+          case $status in
+            0) echo "changed=false" >> "$GITHUB_OUTPUT" ;;
+            2) echo "changed=true" >> "$GITHUB_OUTPUT" ;;
+            *) exit $status ;;
+          esac
         env:
           TF_VAR_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           TF_VAR_cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -129,17 +145,40 @@ jobs:
           path: tfplan.enc
           retention-days: 1
       - run: sudo apt-get update && sudo apt-get install -y rclone
-      - run: rclone sync _site/ r2:yonathan-static-files --checksum --delete-during --exclude ".DS_Store" --dry-run
+      - id: site-sync
+        run: |
+          set -o pipefail
+          rclone sync _site/ r2:yonathan-static-files --checksum --delete-during --exclude ".DS_Store" --dry-run 2>&1 | tee rclone-dry-run.log
+          # the dry run logs "<file>: Skipped copy/delete as --dry-run is set" per change
+          if grep -q ': Skipped ' rclone-dry-run.log; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
         env:
           RCLONE_CONFIG_R2_TYPE: s3
           RCLONE_CONFIG_R2_PROVIDER: Cloudflare
           RCLONE_CONFIG_R2_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY_ID }}
           RCLONE_CONFIG_R2_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY }}
           RCLONE_CONFIG_R2_ENDPOINT: https://${{ secrets.CLOUDFLARE_ACCOUNT_ID }}.r2.cloudflarestorage.com
+      # also deploy when R2 is current but built-site isn't, so it gets its commit
+      - uses: actions/checkout@v7
+        with:
+          ref: built-site
+          path: built-site
+      - id: built-site
+        run: |
+          if diff -rq --exclude=.git _site built-site; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
   terraform-apply:
     runs-on: ubuntu-latest
     environment: production
     needs: [terraform-plan]
+    # skip the approval prompt when there's nothing to deploy
+    if: needs.terraform-plan.outputs.changed == 'true'
     # one deploy at a time, so built-site commits land in deploy order
     concurrency:
       group: production
